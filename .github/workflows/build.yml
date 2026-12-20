@@ -15,11 +15,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+    env:
+      NDK_VERSION: "27.2.12479018"
 
-      - name: Setup Java
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -28,50 +34,143 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install SDK and NDK
+      - name: Install Android SDK and NDK
         run: |
-          sdkmanager "platforms;android-35" \
+          set -e
+
+          sdkmanager \
+            "platforms;android-35" \
             "build-tools;35.0.0" \
             "platform-tools" \
-            "ndk;27.2.12479018"
+            "ndk;$NDK_VERSION"
 
-          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+          test -x "$ANDROID_HOME/ndk/$NDK_VERSION/ndk-build"
+
+      - name: Configure local.properties
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+
+      - name: Download HEV source
+        run: |
+          set -e
+
+          mkdir -p "$RUNNER_TEMP/hev-build"
+          cd "$RUNNER_TEMP/hev-build"
+
+          git clone --recursive --depth 1 \
+            https://github.com/heiher/hev-socks5-tunnel.git jni
+
+          test -f jni/Android.mk
+          test -f jni/Application.mk
+
+          git -C jni submodule status --recursive
 
       - name: Build HEV native libraries
         run: |
-          git clone --recursive --depth 1 \
-            https://github.com/heiher/hev-socks5-tunnel.git
+          set -e
 
-          cd hev-socks5-tunnel
+          cd "$RUNNER_TEMP/hev-build"
 
           "$NDK_HOME/ndk-build" \
-            NDK_PROJECT_PATH=. \
-            APP_BUILD_SCRIPT=Android.mk \
+            -j"$(nproc)" \
+            NDK_PROJECT_PATH="$PWD" \
+            APP_BUILD_SCRIPT="$PWD/jni/Android.mk" \
+            NDK_APPLICATION_MK="$PWD/jni/Application.mk" \
             "APP_ABI=armeabi-v7a arm64-v8a x86 x86_64" \
             APP_PLATFORM=android-26 \
-            NDK_LIBS_OUT="$GITHUB_WORKSPACE/hev-libs" \
-            NDK_OUT=/tmp/hev-obj \
-            clean all
+            APP_OPTIM=release \
+            NDK_LIBS_OUT="$PWD/libs" \
+            NDK_OUT="$PWD/obj"
 
-      - name: Copy native libraries
+          echo "Native libraries generated:"
+          find "$PWD/libs" -type f -name "*.so"
+
+      - name: Copy and verify native libraries
         run: |
-          mkdir -p app/src/main/jniLibs
-          cp -r hev-libs/* app/src/main/jniLibs/
+          set -e
+
+          for ABI in armeabi-v7a arm64-v8a x86 x86_64; do
+            SRC="$RUNNER_TEMP/hev-build/libs/$ABI/libhev-socks5-tunnel.so"
+            DEST="$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI"
+
+            if [ ! -s "$SRC" ]; then
+              echo "::error::Missing HEV library for $ABI"
+              exit 1
+            fi
+
+            mkdir -p "$DEST"
+            cp -f "$SRC" "$DEST/"
+
+            echo "Successfully copied $ABI"
+            file "$DEST/libhev-socks5-tunnel.so"
+          done
+
+          echo "All native libraries:"
+          find app/src/main/jniLibs -name "*.so" -exec ls -lh {} \;
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
+      - name: Check build environment
+        run: |
+          java -version
+          gradle --version
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "NDK_HOME=$NDK_HOME"
+          cat "$NDK_HOME/source.properties"
+
       - name: Build Debug APK
         run: |
-          gradle :app:assembleDebug --stacktrace --no-daemon
+          set -e
 
-      - name: Verify APK
+          if [ -f gradlew ] &&
+             [ -f gradle/wrapper/gradle-wrapper.jar ] &&
+             [ -f gradle/wrapper/gradle-wrapper.properties ]; then
+            chmod +x gradlew
+            ./gradlew :app:assembleDebug \
+              --stacktrace \
+              --no-daemon
+          else
+            gradle :app:assembleDebug \
+              --stacktrace \
+              --no-daemon
+          fi
+
+      - name: Verify APK and native libraries
         run: |
-          test -f app/build/outputs/apk/debug/app-debug.apk
+          set -e
 
-      - name: Upload APK
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -s "$APK" ]; then
+            echo "::error::APK not generated"
+            find app/build/outputs -name "*.apk" || true
+            exit 1
+          fi
+
+          echo "APK generated successfully"
+          ls -lh "$APK"
+
+          unzip -Z1 "$APK" > "$RUNNER_TEMP/apk-files.txt"
+
+          for ABI in armeabi-v7a arm64-v8a x86 x86_64; do
+            if ! grep -Fxq "lib/$ABI/libhev-socks5-tunnel.so" \
+              "$RUNNER_TEMP/apk-files.txt"; then
+              echo "::error::Missing native library inside APK: $ABI"
+              exit 1
+            fi
+
+            echo "Verified $ABI"
+          done
+
+          sha256sum "$APK"
+
+      - name: Upload PresetCam APK
         uses: actions/upload-artifact@v4
         with:
           name: PresetCam-debug-apk
