@@ -116,7 +116,7 @@ jobs:
           find app/src/main/jniLibs -name "*.so" -exec ls -lh {} \;
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.9'
 
